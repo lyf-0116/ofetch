@@ -10,6 +10,7 @@ import {
 import { Readable } from "node:stream";
 import { H3, HTTPError, readBody, serve } from "h3";
 import { $fetch } from "../src/index.ts";
+import { withBase, withQuery } from "../src/utils.url.ts";
 
 describe("ofetch", () => {
   let listener: ReturnType<typeof serve>;
@@ -19,6 +20,7 @@ describe("ofetch", () => {
   const fetch = vi.spyOn(globalThis, "fetch");
 
   beforeAll(async () => {
+    let flakyCalls = 0;
     const app = new H3({ debug: true })
       // .use(async (event) => {
       //   console.log({
@@ -52,6 +54,12 @@ describe("ofetch", () => {
         () => new HTTPError({ status: 403, statusMessage: "Forbidden" })
       )
       .all("/408", () => new HTTPError({ status: 408 }))
+      .all("/408-ok", (event) => {
+        if (++flakyCalls % 2 === 1) {
+          return new HTTPError({ status: 408 });
+        }
+        return { path: event.url.pathname + event.url.search };
+      })
       .all(
         "/204",
         () => null // eslint-disable-line unicorn/no-null
@@ -382,6 +390,42 @@ describe("ofetch", () => {
     expect(parseParams(path)).toMatchObject({ a: "1", b: "2", c: "3" });
   });
 
+  it("applies query and params set in onRequest", async () => {
+    const { path: queryPath } = await $fetch(getURL("echo"), {
+      onRequest(context) {
+        context.options.query = { d: 4 };
+      },
+    });
+    expect(queryPath).to.equal("/echo?d=4");
+
+    const { path: paramsPath } = await $fetch(getURL("echo"), {
+      onRequest(context) {
+        context.options.params = { d: 4 };
+      },
+    });
+    expect(paramsPath).to.equal("/echo?d=4");
+  });
+
+  it("rebuilds query and hooks on retry without duplicating arrays", async () => {
+    let hookCalls = 0;
+    const { path } = await $fetch(getURL("408-ok"), {
+      retry: 1,
+      query: { tag: ["x"] },
+      onRequest(context) {
+        hookCalls++;
+        expect(context.request).to.contain("tag=x");
+        const tags = context.options.query?.tag as string[];
+        context.options.query = {
+          ...context.options.query,
+          signature: `tags-${tags.length}`,
+        };
+      },
+    });
+
+    expect(hookCalls).to.equal(2);
+    expect(path).to.equal("/408-ok?tag=x&signature=tags-1");
+  });
+
   it("uses request headers", async () => {
     expect(
       await $fetch(
@@ -523,5 +567,46 @@ describe("ofetch", () => {
       signal: expect.any(AbortSignal),
       timeout: 10_000,
     });
+  });
+});
+
+describe("url utils", () => {
+  it("replaces array query values instead of appending duplicates", () => {
+    expect(withQuery("/x?a=1", { a: [2, 3] })).to.equal("/x?a=2&a=3");
+    expect(withQuery("/x?a=2&a=3", { a: [2, 3] })).to.equal("/x?a=2&a=3");
+    expect(withQuery("/x?a=1", { a: [] })).to.equal("/x");
+  });
+
+  it("matches base paths by segment", () => {
+    expect(withBase("/api/users", "/api")).to.equal("/api/users");
+    expect(withBase("/apiary/users", "/api")).to.equal("/api/apiary/users");
+    expect(withBase("users", "https://api.example.com/")).to.equal(
+      "https://api.example.com/users"
+    );
+  });
+
+  it("matches absolute inputs by host and path", () => {
+    expect(
+      withBase(
+        "https://api.example.com/api/users",
+        "https://api.example.com/api"
+      )
+    ).to.equal("https://api.example.com/api/users");
+
+    expect(
+      withBase(
+        "https://api.example.com.attacker.com/steal",
+        "https://api.example.com"
+      )
+    ).to.equal(
+      "https://api.example.com/https://api.example.com.attacker.com/steal"
+    );
+  });
+
+  it("preserves and merges base query parameters", () => {
+    expect(withBase("/users", "/api?key=abc")).to.equal("/api/users?key=abc");
+    expect(withBase("/users?key=new", "/api?key=old&other=1")).to.equal(
+      "/api/users?key=new&other=1"
+    );
   });
 });

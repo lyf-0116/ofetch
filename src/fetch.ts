@@ -33,10 +33,38 @@ const retryStatusCodes = new Set([
 // https://developer.mozilla.org/en-US/docs/Web/API/Response/body
 const nullBodyResponses = new Set([101, 204, 205, 304]);
 
+function requestQuery(options: FetchOptions): Record<string, any> | undefined {
+  return options.query || options.params;
+}
+
+function normalizeRequest(
+  request: FetchRequest,
+  options: FetchOptions
+): FetchRequest {
+  if (typeof request !== "string") {
+    return request;
+  }
+
+  let normalizedRequest = request;
+  if (options.baseURL) {
+    normalizedRequest = withBase(normalizedRequest, options.baseURL);
+  }
+
+  const query = requestQuery(options);
+  if (query) {
+    normalizedRequest = withQuery(normalizedRequest, query);
+  }
+
+  return normalizedRequest;
+}
+
 export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
   const { fetch = globalThis.fetch } = globalOptions;
 
-  async function onError(context: FetchContext): Promise<FetchResponse<any>> {
+  async function onError(
+    context: FetchContext,
+    retry: (retry: number) => Promise<FetchResponse<any>>
+  ): Promise<FetchResponse<any>> {
     // Is Abort
     // If it is an active abort, it will not retry automatically.
     // https://developer.mozilla.org/en-US/docs/Web/API/DOMException#error_names
@@ -69,10 +97,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
           await new Promise((resolve) => setTimeout(resolve, retryDelay));
         }
         // Timeout
-        return $fetchRaw(context.request, {
-          ...context.options,
-          retry: retries - 1,
-        });
+        return retry(retries - 1);
       }
     }
 
@@ -90,6 +115,9 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
     T = any,
     R extends ResponseType = "json",
   >(_request: FetchRequest, _options: FetchOptions<R> = {}) {
+    const retryRequest = (retry: number) =>
+      $fetchRaw(_request, { ..._options, retry });
+
     const context: FetchContext = {
       request: _request,
       options: resolveFetchOptions<R, T>(
@@ -107,25 +135,17 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       context.options.method = context.options.method.toUpperCase();
     }
 
+    // Normalize baseURL and query before hooks so hooks always see the
+    // complete request. The original request/options are kept for retries.
+    context.request = normalizeRequest(context.request, context.options);
+
     if (context.options.onRequest) {
       await callHooks(context, context.options.onRequest);
     }
 
-    if (typeof context.request === "string") {
-      if (context.options.baseURL) {
-        context.request = withBase(context.request, context.options.baseURL);
-      }
-      if (context.options.query) {
-        context.request = withQuery(context.request, context.options.query);
-        delete context.options.query;
-      }
-      if ("query" in context.options) {
-        delete context.options.query;
-      }
-      if ("params" in context.options) {
-        delete context.options.params;
-      }
-    }
+    // Rebuild once more from the same options so query added or changed in
+    // onRequest is included without consuming it from options.
+    context.request = normalizeRequest(context.request, context.options);
 
     if (context.options.body && isPayloadMethod(context.options.method)) {
       if (isJSONSerializable(context.options.body)) {
@@ -178,10 +198,12 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
     }
 
     try {
-      context.response = await fetch(
-        context.request,
-        context.options as RequestInit
-      );
+      const fetchOptions = {
+        ...context.options,
+      } as RequestInit & FetchOptions;
+      delete fetchOptions.query;
+      delete fetchOptions.params;
+      context.response = await fetch(context.request, fetchOptions);
     } catch (error) {
       context.error = error as Error;
       if (context.options.onRequestError) {
@@ -190,7 +212,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
           context.options.onRequestError
         );
       }
-      return await onError(context);
+      return await onError(context, retryRequest);
     } finally {
       if (abortTimeout) {
         clearTimeout(abortTimeout);
@@ -250,7 +272,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
           context.options.onResponseError
         );
       }
-      return await onError(context);
+      return await onError(context, retryRequest);
     }
 
     return context.response;
