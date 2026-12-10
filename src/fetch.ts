@@ -41,6 +41,7 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
     // If it is an active abort, it will not retry automatically.
     // https://developer.mozilla.org/en-US/docs/Web/API/DOMException#error_names
     const isAbort =
+      context.options.signal?.aborted ||
       (context.error &&
         context.error.name === "AbortError" &&
         !context.options.timeout) ||
@@ -68,11 +69,17 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
         if (retryDelay > 0) {
           await new Promise((resolve) => setTimeout(resolve, retryDelay));
         }
-        // Timeout
-        return $fetchRaw(context.request, {
-          ...context.options,
-          retry: retries - 1,
-        });
+        // Do not retry if the request was aborted while waiting
+        if (context.options.signal?.aborted) {
+          context.error = (context.options.signal.reason ||
+            context.error) as Error;
+        } else {
+          // Timeout
+          return $fetchRaw(context.request, {
+            ...context.options,
+            retry: retries - 1,
+          });
+        }
       }
     }
 
@@ -143,8 +150,8 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
 
         // Set Content-Type and Accept headers to application/json by default
         // for JSON serializable request bodies.
-        // Pass empty object as older browsers don't support undefined.
-        context.options.headers = new Headers(context.options.headers || {});
+        // `resolveFetchOptions` always returns a fresh `Headers` instance
+        // owned by this request, so it is safe to mutate in place.
         if (!contentType) {
           context.options.headers.set("content-type", "application/json");
         }
@@ -166,13 +173,14 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
       }
     }
 
-    let abortTimeout: NodeJS.Timeout | undefined;
-
+    // Compose a per-attempt timeout signal without mutating `context.options`,
+    // so retries start with a fresh timeout and the original user signal.
+    let signal = context.options.signal;
     if (context.options.timeout) {
-      context.options.signal = context.options.signal
+      signal = signal
         ? AbortSignal.any([
             AbortSignal.timeout(context.options.timeout),
-            context.options.signal,
+            signal,
           ])
         : AbortSignal.timeout(context.options.timeout);
     }
@@ -180,7 +188,9 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
     try {
       context.response = await fetch(
         context.request,
-        context.options as RequestInit
+        (signal === context.options.signal
+          ? context.options
+          : { ...context.options, signal }) as RequestInit
       );
     } catch (error) {
       context.error = error as Error;
@@ -191,10 +201,6 @@ export function createFetch(globalOptions: CreateFetchOptions = {}): $Fetch {
         );
       }
       return await onError(context);
-    } finally {
-      if (abortTimeout) {
-        clearTimeout(abortTimeout);
-      }
     }
 
     const hasBody =

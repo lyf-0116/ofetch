@@ -524,4 +524,159 @@ describe("ofetch", () => {
       timeout: 10_000,
     });
   });
+
+  it("one logical request makes one actual call", async () => {
+    await $fetch(getURL("ok"));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockClear();
+    await $fetch(getURL("ok"), { query: { a: "1" }, retry: 2 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("query with special characters builds a valid url", async () => {
+    const values = {
+      slash: "/a/b",
+      question: "x?y=1",
+      hash: "a#b",
+      amp: "a&b=c",
+      space: "a b",
+      percent: "a%b",
+      unicode: "中文",
+    };
+    const params = await $fetch(getURL("params"), { query: values });
+    expect(params).toMatchObject(values);
+
+    // Existing query string in the input is preserved and extended
+    const params2 = await $fetch(getURL("params?existing=/a?b#frag"), {
+      query: { extra: "c/d?e" },
+    });
+    expect(params2).toMatchObject({
+      existing: "/a?b",
+      extra: "c/d?e",
+    });
+  });
+
+  it("timeout retry uses a fresh signal per attempt", async () => {
+    let hits = 0;
+    const app = new H3().all("/flaky-timeout", async () => {
+      hits++;
+      if (hits === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return { hits };
+    });
+    const flaky = await serve(app, { port: 0, hostname: "localhost" }).ready();
+    const res = await $fetch(flaky.url + "flaky-timeout", {
+      timeout: 50,
+      retry: 2,
+      retryDelay: 10,
+    });
+    expect(res).toMatchObject({ hits: 2 });
+    expect(hits).toBe(2);
+    await flaky.close();
+  });
+
+  it("does not retry after abort", async () => {
+    fetch.mockClear();
+    const controller = new AbortController();
+    const promise = $fetch(getURL("timeout"), {
+      retry: 3,
+      retryDelay: 1,
+      timeout: 5000,
+      signal: controller.signal,
+    }).catch((error: any) => error);
+    setTimeout(() => controller.abort(), 20);
+    const error = await promise;
+    expect(error.toString()).toMatch(/aborted/);
+    const callsAtAbort = fetch.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fetch.mock.calls.length).toBe(callsAtAbort);
+  });
+
+  it("does not retry when aborted during retryDelay", async () => {
+    fetch.mockClear();
+    const controller = new AbortController();
+    const promise = $fetch(getURL("408"), {
+      retry: 3,
+      retryDelay: 100,
+      signal: controller.signal,
+    }).catch((error: any) => error);
+    setTimeout(() => controller.abort(), 20);
+    const error = await promise;
+    expect(error.toString()).toMatch(/aborted/);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(fetch.mock.calls.length).toBe(1);
+  });
+
+  it("response headers are isolated per request and per retry", async () => {
+    let hits = 0;
+    const app = new H3().all("/headers", (event) => {
+      hits++;
+      const id = event.req.headers.get("x-id") || "none";
+      event.res.headers.set("x-attempt", String(hits));
+      event.res.headers.set("x-echo-id", String(id));
+      if (event.req.headers.get("x-leaked-response-header")) {
+        throw new HTTPError({ status: 500, statusMessage: "header leaked" });
+      }
+      return { id };
+    });
+    const headerServer = await serve(app, {
+      port: 0,
+      hostname: "localhost",
+    }).ready();
+
+    // Concurrent requests each get their own response headers
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        $fetch.raw(headerServer.url + "headers", {
+          headers: { "x-id": String(i) },
+        })
+      )
+    );
+    for (const [i, response] of responses.entries()) {
+      expect(response.headers.get("x-echo-id")).toBe(String(i));
+      expect((response._data as any).id).toBe(String(i));
+    }
+
+    // Sequential requests to the same url do not share response headers
+    const first = await $fetch.raw(headerServer.url + "headers");
+    const second = await $fetch.raw(headerServer.url + "headers");
+    expect(first.headers).not.toBe(second.headers);
+    expect(first.headers.get("x-attempt")).not.toBe(
+      second.headers.get("x-attempt")
+    );
+    expect(second.headers.has("x-leaked-response-header")).toBe(false);
+
+    await headerServer.close();
+  });
+
+  it("retry does not leak response headers into the next request", async () => {
+    let hits = 0;
+    const seenRequestHeaders: Record<string, any>[] = [];
+    const app = new H3().all("/retry-headers", (event) => {
+      hits++;
+      seenRequestHeaders.push(Object.fromEntries(event.req.headers));
+      event.res.headers.set("x-upstream", `attempt-${hits}`);
+      if (hits === 1) {
+        event.res.status = 500;
+        return "fail";
+      }
+      return "ok";
+    });
+    const retryServer = await serve(app, {
+      port: 0,
+      hostname: "localhost",
+    }).ready();
+
+    const response = await $fetch.raw(retryServer.url + "retry-headers", {
+      retry: 2,
+      retryDelay: 1,
+    });
+    expect(hits).toBe(2);
+    // Final response headers belong to the last attempt only
+    expect(response.headers.get("x-upstream")).toBe("attempt-2");
+    // The retry request did not carry any of the previous response headers
+    expect(seenRequestHeaders[1]).not.toHaveProperty("x-upstream");
+    await retryServer.close();
+  });
 });
